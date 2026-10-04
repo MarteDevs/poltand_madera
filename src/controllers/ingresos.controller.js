@@ -41,7 +41,7 @@ async function recalcularEstadoRequerimiento(conexion, requerimiento_id) {
 // ==============================================================================
 // 1. OBTENER FALTANTES (Para mostrar en la pantalla de "Registrar Ingreso" en Vue)
 // ==============================================================================
-const getRequerimientosPendientes = async (req, res) => {
+const getRequerimientosPendientes = async (req, res, next) => {
     try {
         // Esta consulta es magia pura: Suma todo lo entregado y resta el total del pedido
         const query = `
@@ -75,125 +75,148 @@ const getRequerimientosPendientes = async (req, res) => {
         const [rows] = await db.query(query);
         res.json(rows);
     } catch (error) {
-        console.error('Error calculando faltantes:', error);
-        res.status(500).json({ mensaje: 'Error al calcular los faltantes' });
+        next(error);
     }
 };
 
 // ==============================================================================
 // 2. CREAR EL INGRESO (Y actualizar estado automáticamente)
 // ==============================================================================
-const crearIngreso = async (req, res) => {
-    const conexion = await db.getConnection();
-
-    try {
-        let { fecha, viaje, viaje_id, vale, observacion, detalles, tipo_pago } = req.body;
-
-        if (!detalles || detalles.length === 0) {
-            return res.status(400).json({ mensaje: 'El ingreso debe tener al menos un artículo entregado.' });
+// Calcula el siguiente correlativo del día buscando el máximo real entre los
+// códigos existentes (no contando filas: un DELETE de un ingreso de en medio
+// del día no debe poder reciclar un correlativo ya usado por otro ingreso).
+// FOR UPDATE bloquea esas filas hasta el commit/rollback de la transacción
+// llamante para serializar inserciones concurrentes del mismo día.
+async function siguienteCorrelativoIngreso(conexion, prefijoDia) {
+    const [codigosHoy] = await conexion.query(
+        `SELECT codigo_ingreso FROM ingresos WHERE codigo_ingreso LIKE ? FOR UPDATE`,
+        [`${prefijoDia}%`]
+    );
+    let maxCorrelativo = 0;
+    for (const row of codigosHoy) {
+        const partes = row.codigo_ingreso.split('-');
+        const posible = parseInt(partes[partes.length - 1], 10);
+        if (!isNaN(posible) && posible > maxCorrelativo) {
+            maxCorrelativo = posible;
         }
+    }
+    return (maxCorrelativo + 1).toString().padStart(3, '0');
+}
 
-        // Regla de negocio: DEPÓSITO y DIRECTO no tienen número de viaje
-        if (tipo_pago === 'DEPOSITO' || tipo_pago === 'DIRECTO') {
-            viaje = null;
-            viaje_id = null;
-        }
+const crearIngreso = async (req, res, next) => {
+    let { fecha, viaje, viaje_id, vale, observacion, detalles, tipo_pago } = req.body;
 
-        await conexion.beginTransaction(); // 🛡️ Iniciamos transacción
+    if (!detalles || detalles.length === 0) {
+        return res.status(400).json({ mensaje: 'El ingreso debe tener al menos un artículo entregado.' });
+    }
 
-        // 1. Generar Código de Ingreso (Ej: ENT-20260403-V123)
-        const fechaActual = new Date(fecha);
-        const anioMesDia = `${fechaActual.getFullYear()}${(fechaActual.getMonth() + 1).toString().padStart(2, '0')}${fechaActual.getDate().toString().padStart(2, '0')}`;
-        const prefijoTipo = (tipo_pago === 'DEPOSITO') ? 'DEP' : (tipo_pago === 'DIRECTO' ? 'DIR' : null);
-        const viajeLimpio = prefijoTipo || (viaje ? viaje.replace(/\s+/g, '-').toUpperCase() : 'SV'); // SV = Sin Viaje
-        
-        // Correlativo secuencial basado en ingresos del mismo día
-        const [ingresosHoy] = await conexion.query(
-            `SELECT COUNT(*) AS total FROM ingresos WHERE DATE(fecha) = ?`,
-            [fecha]
-        );
-        const nextCorrelativo = (ingresosHoy[0].total + 1);
-        const correlativo = nextCorrelativo.toString().padStart(3, '0');
-        const codigo_ingreso = `ENT-${anioMesDia}-${viajeLimpio}-${correlativo}`;
+    // Regla de negocio: DEPÓSITO y DIRECTO no tienen número de viaje
+    if (tipo_pago === 'DEPOSITO' || tipo_pago === 'DIRECTO') {
+        viaje = null;
+        viaje_id = null;
+    }
 
-        // 2. Insertar CABECERA del ingreso
-        const [resCabecera] = await conexion.query(
-            `INSERT INTO ingresos (codigo_ingreso, fecha, viaje, viaje_id, vale, observacion, tipo_pago) 
-             VALUES (?, ?, ?, ?, ?, ?, ?)`,
-            [codigo_ingreso, fecha, viaje || null, viaje_id || null, vale, observacion, tipo_pago || null]
-        );
-        const ingreso_id = resCabecera.insertId;
+    const fechaActual = new Date(fecha);
+    const anioMesDia = `${fechaActual.getFullYear()}${(fechaActual.getMonth() + 1).toString().padStart(2, '0')}${fechaActual.getDate().toString().padStart(2, '0')}`;
+    const prefijoTipo = (tipo_pago === 'DEPOSITO') ? 'DEP' : (tipo_pago === 'DIRECTO' ? 'DIR' : null);
+    const viajeLimpio = prefijoTipo || (viaje ? viaje.replace(/\s+/g, '-').toUpperCase() : 'SV'); // SV = Sin Viaje
+    const prefijoDia = `ENT-${anioMesDia}-`;
 
-        // 3. Insertar DETALLES de la entrega
-        for (const item of detalles) {
-            if (item.requerimiento_detalle_id) {
-                // ITEM NORMAL (Con Requerimiento)
-                await conexion.query(
-                    `INSERT INTO ingresos_detalle (ingreso_id, requerimiento_detalle_id, cantidad_entregada, es_extra) 
-                     VALUES (?, ?, ?, 0)`,
-                    [ingreso_id, item.requerimiento_detalle_id, item.cantidad_entregada]
-                );
-            } else {
-                // ITEM EXTRA (Sin Requerimiento)
-                await conexion.query(
-                    `INSERT INTO ingresos_detalle 
-                     (ingreso_id, articulo_id, proveedor_id, mina_id, cantidad_entregada, precio_proveedor, precio_mina, es_extra) 
-                     VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
-                    [
-                        ingreso_id, 
-                        item.articulo_id, 
-                        item.proveedor_id, 
-                        item.mina_id, 
-                        item.cantidad_entregada, 
-                        item.precio_proveedor, 
-                        item.precio_mina
-                    ]
-                );
-            }
-        }
+    const MAX_INTENTOS = 3;
+    for (let intento = 1; intento <= MAX_INTENTOS; intento++) {
+        const conexion = await db.getConnection();
+        try {
+            await conexion.beginTransaction(); // 🛡️ Iniciamos transacción
 
-        // ======================================================================
-        // 4. MAGIA: ACTUALIZAR ESTADO DEL REQUERIMIENTO (¿Ya se completó?)
-        // ======================================================================
-        
-        // A. Extraemos solo los IDs de los detalles de requerimiento REALES (no nulos)
-        const reqDetIds = detalles
-            .map(d => d.requerimiento_detalle_id)
-            .filter(id => id != null);
-        
-        if (reqDetIds.length > 0) {
-            // B. Buscamos a qué "Cabeceras de Requerimiento" pertenecen esos detalles
-            const [reqsAfectados] = await conexion.query(
-                `SELECT DISTINCT requerimiento_id FROM requerimientos_detalle WHERE id IN (?)`, 
-                [reqDetIds]
+            // 1. Generar Código de Ingreso (Ej: ENT-20260403-V123-003)
+            const correlativo = await siguienteCorrelativoIngreso(conexion, prefijoDia);
+            const codigo_ingreso = `${prefijoDia}${viajeLimpio}-${correlativo}`;
+
+            // 2. Insertar CABECERA del ingreso
+            const [resCabecera] = await conexion.query(
+                `INSERT INTO ingresos (codigo_ingreso, fecha, viaje, viaje_id, vale, observacion, tipo_pago)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+                [codigo_ingreso, fecha, viaje || null, viaje_id || null, vale, observacion, tipo_pago || null]
             );
+            const ingreso_id = resCabecera.insertId;
 
-            // C. Por cada requerimiento afectado, verificamos si aún tiene faltantes
-            for (const r of reqsAfectados) {
-                await recalcularEstadoRequerimiento(conexion, r.requerimiento_id);
+            // 3. Insertar DETALLES de la entrega
+            for (const item of detalles) {
+                if (item.requerimiento_detalle_id) {
+                    // ITEM NORMAL (Con Requerimiento)
+                    await conexion.query(
+                        `INSERT INTO ingresos_detalle (ingreso_id, requerimiento_detalle_id, cantidad_entregada, es_extra)
+                         VALUES (?, ?, ?, 0)`,
+                        [ingreso_id, item.requerimiento_detalle_id, item.cantidad_entregada]
+                    );
+                } else {
+                    // ITEM EXTRA (Sin Requerimiento)
+                    await conexion.query(
+                        `INSERT INTO ingresos_detalle
+                         (ingreso_id, articulo_id, proveedor_id, mina_id, cantidad_entregada, precio_proveedor, precio_mina, es_extra)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, 1)`,
+                        [
+                            ingreso_id,
+                            item.articulo_id,
+                            item.proveedor_id,
+                            item.mina_id,
+                            item.cantidad_entregada,
+                            item.precio_proveedor,
+                            item.precio_mina
+                        ]
+                    );
+                }
             }
+
+            // ======================================================================
+            // 4. MAGIA: ACTUALIZAR ESTADO DEL REQUERIMIENTO (¿Ya se completó?)
+            // ======================================================================
+
+            // A. Extraemos solo los IDs de los detalles de requerimiento REALES (no nulos)
+            const reqDetIds = detalles
+                .map(d => d.requerimiento_detalle_id)
+                .filter(id => id != null);
+
+            if (reqDetIds.length > 0) {
+                // B. Buscamos a qué "Cabeceras de Requerimiento" pertenecen esos detalles
+                const [reqsAfectados] = await conexion.query(
+                    `SELECT DISTINCT requerimiento_id FROM requerimientos_detalle WHERE id IN (?)`,
+                    [reqDetIds]
+                );
+
+                // C. Por cada requerimiento afectado, verificamos si aún tiene faltantes
+                for (const r of reqsAfectados) {
+                    await recalcularEstadoRequerimiento(conexion, r.requerimiento_id);
+                }
+            }
+
+            await conexion.commit(); // ✅ Confirmamos transacción
+
+            return res.status(201).json({
+                mensaje: 'Ingreso registrado correctamente. Faltantes y estados actualizados.',
+                codigo_ingreso: codigo_ingreso
+            });
+
+        } catch (error) {
+            await conexion.rollback(); // ❌ Revertimos si hay error
+            // Dos requests concurrentes pudieron generar el mismo codigo_ingreso
+            // (requiere UNIQUE KEY en esa columna): reintentamos con un nuevo
+            // correlativo en vez de fallar la petición del usuario.
+            const esDuplicadoDeCodigo = error.code === 'ER_DUP_ENTRY' && /codigo_ingreso/i.test(error.message || '');
+            if (esDuplicadoDeCodigo && intento < MAX_INTENTOS) {
+                continue;
+            }
+            return next(error);
+        } finally {
+            conexion.release();
         }
-
-        await conexion.commit(); // ✅ Confirmamos transacción
-
-        res.status(201).json({
-            mensaje: 'Ingreso registrado correctamente. Faltantes y estados actualizados.',
-            codigo_ingreso: codigo_ingreso
-        });
-
-    } catch (error) {
-        await conexion.rollback(); // ❌ Revertimos si hay error
-        console.error('Error al crear ingreso:', error);
-        res.status(500).json({ mensaje: 'Error al registrar el ingreso' });
-    } finally {
-        conexion.release();
     }
 };
 
 // ==============================================================================
 // 3. HISTORIAL DE INGRESOS (Lista de todos los viajes registrados)
 // ==============================================================================
-const getHistorialIngresos = async (req, res) => {
+const getHistorialIngresos = async (req, res, next) => {
     try {
         const query = `
             SELECT 
@@ -249,15 +272,14 @@ const getHistorialIngresos = async (req, res) => {
         const [rows] = await db.query(query);
         res.json(rows);
     } catch (error) {
-        console.error('Error al obtener historial de ingresos:', error);
-        res.status(500).json({ mensaje: 'Error al obtener el historial de ingresos' });
+        next(error);
     }
 };
 
 // ==============================================================================
 // 4. DETALLE DE UN INGRESO ESPECÍFICO (Qué artículos llegaron en ese viaje)
 // ==============================================================================
-const getDetalleIngreso = async (req, res) => {
+const getDetalleIngreso = async (req, res, next) => {
     try {
         const { id } = req.params;
         const query = `
@@ -292,15 +314,14 @@ const getDetalleIngreso = async (req, res) => {
         }
         res.json(rows);
     } catch (error) {
-        console.error('Error al obtener detalle de ingreso:', error);
-        res.status(500).json({ mensaje: 'Error al obtener el detalle del ingreso' });
+        next(error);
     }
 };
 
 // ==============================================================================
 // 5. HISTORIAL DE INGRESOS DETALLADO (Para Excel)
 // ==============================================================================
-const getHistorialIngresosDetallado = async (req, res) => {
+const getHistorialIngresosDetallado = async (req, res, next) => {
     try {
         const query = `
             SELECT 
@@ -336,15 +357,14 @@ const getHistorialIngresosDetallado = async (req, res) => {
         const [rows] = await db.query(query);
         res.json(rows);
     } catch (error) {
-        console.error('Error al obtener historial detallado:', error);
-        res.status(500).json({ mensaje: 'Error al obtener el historial detallado' });
+        next(error);
     }
 };
 
 // ==============================================================================
 // 6. ELIMINAR INGRESO
 // ==============================================================================
-const eliminarIngreso = async (req, res) => {
+const eliminarIngreso = async (req, res, next) => {
     const conexion = await db.getConnection();
     try {
         const { id } = req.params;
@@ -379,8 +399,7 @@ const eliminarIngreso = async (req, res) => {
 
     } catch (error) {
         await conexion.rollback();
-        console.error('Error al eliminar ingreso:', error);
-        res.status(500).json({ mensaje: 'Error al eliminar el ingreso' });
+        next(error);
     } finally {
         conexion.release();
     }
@@ -389,7 +408,7 @@ const eliminarIngreso = async (req, res) => {
 // ==============================================================================
 // 7. ACTUALIZAR (EDITAR) INGRESO
 // ==============================================================================
-const actualizarIngreso = async (req, res) => {
+const actualizarIngreso = async (req, res, next) => {
     const conexion = await db.getConnection();
     try {
         const { id } = req.params;
@@ -479,8 +498,7 @@ const actualizarIngreso = async (req, res) => {
 
     } catch (error) {
         await conexion.rollback();
-        console.error('Error al actualizar ingreso:', error);
-        res.status(500).json({ mensaje: 'Error al actualizar el ingreso' });
+        next(error);
     } finally {
         conexion.release();
     }

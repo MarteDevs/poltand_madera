@@ -1,22 +1,21 @@
 const db = require('../config/db');
 const bcrypt = require('bcrypt');
 
-const getUsuarios = async (req, res) => {
+const getUsuarios = async (req, res, next) => {
     try {
         const [rows] = await db.query(`
             SELECT id, nombre, username, rol_id, estado
-            FROM usuarios 
-            WHERE estado = 1 
+            FROM usuarios
+            WHERE estado = 1
             ORDER BY id DESC
         `);
         res.json(rows);
     } catch (error) {
-        console.error('Error al obtener usuarios:', error);
-        res.status(500).json({ mensaje: 'Error al obtener usuarios' });
+        next(error);
     }
 };
 
-const crearUsuario = async (req, res) => {
+const crearUsuario = async (req, res, next) => {
     try {
         const { nombre, username, password, rol_id } = req.body;
 
@@ -44,12 +43,11 @@ const crearUsuario = async (req, res) => {
             id: resultado.insertId
         });
     } catch (error) {
-        console.error('Error al crear usuario:', error);
-        res.status(500).json({ mensaje: 'Error al crear usuario' });
+        next(error);
     }
 };
 
-const actualizarUsuario = async (req, res) => {
+const actualizarUsuario = async (req, res, next) => {
     try {
         const { id } = req.params;
         const { nombre, username, rol_id, password } = req.body;
@@ -86,12 +84,14 @@ const actualizarUsuario = async (req, res) => {
 
         res.json({ mensaje: 'Usuario actualizado exitosamente' });
     } catch (error) {
-        console.error('Error al actualizar usuario:', error);
-        res.status(500).json({ mensaje: 'Error al actualizar usuario' });
+        next(error);
     }
 };
 
-const eliminarUsuario = async (req, res) => {
+// Borrado lógico (estado = 0). Se nombra "desactivar" -no "eliminar"- para no
+// sugerir un borrado físico, a diferencia de requerimientos/ingresos donde
+// "eliminar" sí es un DELETE real.
+const desactivarUsuario = async (req, res, next) => {
     try {
         const { id } = req.params;
 
@@ -100,17 +100,15 @@ const eliminarUsuario = async (req, res) => {
             return res.status(400).json({ mensaje: 'No puedes borrar tu propia cuenta' });
         }
 
-        // Borrado lógico
         const [resultado] = await db.query('UPDATE usuarios SET estado = 0 WHERE id = ?', [id]);
 
         if (resultado.affectedRows === 0) {
             return res.status(404).json({ mensaje: 'Usuario no encontrado' });
         }
 
-        res.json({ mensaje: 'Usuario eliminado exitosamente' });
+        res.json({ mensaje: 'Usuario desactivado exitosamente' });
     } catch (error) {
-        console.error('Error al eliminar usuario:', error);
-        res.status(500).json({ mensaje: 'Error al eliminar usuario' });
+        next(error);
     }
 };
 
@@ -118,5 +116,5 @@ module.exports = {
     getUsuarios,
     crearUsuario,
     actualizarUsuario,
-    eliminarUsuario
+    desactivarUsuario
 };

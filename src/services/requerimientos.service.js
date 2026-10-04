@@ -11,10 +11,14 @@ class RequerimientosService {
 
         const prefix = `REQ-${mesActual}-`;
 
+        // FOR UPDATE: bloquea las filas con ese prefijo hasta el commit/rollback de la
+        // transacción llamante, serializando a los requests concurrentes que generan
+        // código para el mismo mes (evita que dos lean el mismo "último correlativo").
         const [rows] = await conexion.query(
-            `SELECT codigo_req FROM requerimientos 
+            `SELECT codigo_req FROM requerimientos
              WHERE codigo_req LIKE ?
-             ORDER BY LENGTH(codigo_req) DESC, codigo_req DESC LIMIT 1`,
+             ORDER BY LENGTH(codigo_req) DESC, codigo_req DESC LIMIT 1
+             FOR UPDATE`,
             [`${prefix}%`]
         );
         
@@ -38,39 +42,49 @@ class RequerimientosService {
      * Crea un nuevo requerimiento con sus detalles en una transacción
      */
     async crear(data) {
-        const conexion = await pool.getConnection();
-        try {
-            await conexion.beginTransaction();
+        const MAX_INTENTOS = 3;
+        for (let intento = 1; intento <= MAX_INTENTOS; intento++) {
+            const conexion = await pool.getConnection();
+            try {
+                await conexion.beginTransaction();
 
-            const { fecha, mina_id, supervisor_id, tipo_pago, detalles } = data;
-            const codigo_req = await this.generarCodigo(conexion, fecha);
+                const { fecha, mina_id, supervisor_id, tipo_pago, detalles } = data;
+                const codigo_req = await this.generarCodigo(conexion, fecha);
 
-            // 1. Insertar cabecera
-            const [result] = await conexion.query(
-                `INSERT INTO requerimientos (codigo_req, fecha, mina_id, supervisor_id, tipo_pago, estado) 
-                 VALUES (?, ?, ?, ?, ?, 'PENDIENTE')`,
-                [codigo_req, fecha, mina_id, supervisor_id, tipo_pago || null]
-            );
-
-            const requerimiento_id = result.insertId;
-
-            // 2. Insertar detalles
-            for (const d of detalles) {
-                await conexion.query(
-                    `INSERT INTO requerimientos_detalle 
-                     (requerimiento_id, articulo_id, proveedor_id, cantidad, precio_proveedor, precio_mina)
-                     VALUES (?, ?, ?, ?, ?, ?)`,
-                    [requerimiento_id, d.articulo_id, d.proveedor_id, d.cantidad, d.precio_proveedor, d.precio_mina]
+                // 1. Insertar cabecera
+                const [result] = await conexion.query(
+                    `INSERT INTO requerimientos (codigo_req, fecha, mina_id, supervisor_id, tipo_pago, estado)
+                     VALUES (?, ?, ?, ?, ?, 'PENDIENTE')`,
+                    [codigo_req, fecha, mina_id, supervisor_id, tipo_pago || null]
                 );
-            }
 
-            await conexion.commit();
-            return { success: true, codigo: codigo_req };
-        } catch (error) {
-            await conexion.rollback();
-            throw error;
-        } finally {
-            conexion.release();
+                const requerimiento_id = result.insertId;
+
+                // 2. Insertar detalles
+                for (const d of detalles) {
+                    await conexion.query(
+                        `INSERT INTO requerimientos_detalle
+                         (requerimiento_id, articulo_id, proveedor_id, cantidad, precio_proveedor, precio_mina)
+                         VALUES (?, ?, ?, ?, ?, ?)`,
+                        [requerimiento_id, d.articulo_id, d.proveedor_id, d.cantidad, d.precio_proveedor, d.precio_mina]
+                    );
+                }
+
+                await conexion.commit();
+                return { success: true, codigo: codigo_req };
+            } catch (error) {
+                await conexion.rollback();
+                // Si dos requests concurrentes generaron el mismo codigo_req (requiere
+                // UNIQUE KEY en esa columna), reintentamos con un nuevo correlativo en
+                // vez de fallar la petición del usuario.
+                const esDuplicadoDeCodigo = error.code === 'ER_DUP_ENTRY' && /codigo_req/i.test(error.message || '');
+                if (esDuplicadoDeCodigo && intento < MAX_INTENTOS) {
+                    continue;
+                }
+                throw error;
+            } finally {
+                conexion.release();
+            }
         }
     }
 

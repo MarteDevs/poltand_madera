@@ -3,6 +3,9 @@ const router = express.Router();
 const ingresosController = require('../controllers/ingresos.controller');
 const { verificarToken, esAdmin } = require('../middleware/auth.middleware');
 const { validarApiKey } = require('../middleware/apiKey.middleware');
+const { validarCamposRequeridos, validarIdParam } = require('../middleware/validator.middleware');
+
+const camposIngreso = ['fecha', 'detalles'];
 
 // GET: Historial de todos los ingresos registrados
 router.get('/', verificarToken, ingresosController.getHistorialIngresos);
@@ -17,15 +20,15 @@ router.get('/exportar/detallado', verificarToken, ingresosController.getHistoria
 router.get('/pendientes', verificarToken, ingresosController.getRequerimientosPendientes);
 
 // GET: Detalle de un ingreso específico (qué artículos llegaron en ese viaje)
-router.get('/:id/detalle', verificarToken, ingresosController.getDetalleIngreso);
+router.get('/:id/detalle', [verificarToken, validarIdParam], ingresosController.getDetalleIngreso);
 
 // POST: Registrar un camión/viaje con sus entregas
-router.post('/', [verificarToken, esAdmin], ingresosController.crearIngreso);
+router.post('/', [verificarToken, esAdmin, validarCamposRequeridos(camposIngreso)], ingresosController.crearIngreso);
 
 // PUT: Actualizar/Editar un ingreso existente
-router.put('/:id', [verificarToken, esAdmin], ingresosController.actualizarIngreso);
+router.put('/:id', [verificarToken, esAdmin, validarIdParam, validarCamposRequeridos(camposIngreso)], ingresosController.actualizarIngreso);
 
 // DELETE: Eliminar un ingreso
-router.delete('/:id', [verificarToken, esAdmin], ingresosController.eliminarIngreso);
+router.delete('/:id', [verificarToken, esAdmin, validarIdParam], ingresosController.eliminarIngreso);
 
 module.exports = router;

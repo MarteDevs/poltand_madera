@@ -2,7 +2,7 @@ const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const db = require('../config/db');
 
-const login = async (req, res) => {
+const login = async (req, res, next) => {
     try {
         const { username, password } = req.body;
 
@@ -47,8 +47,7 @@ const login = async (req, res) => {
         });
 
     } catch (error) {
-        console.error('Error en el login:', error);
-        res.status(500).json({ mensaje: 'Error interno del servidor' });
+        next(error);
     }
 };
 

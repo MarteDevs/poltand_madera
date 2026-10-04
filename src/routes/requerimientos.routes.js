@@ -3,9 +3,12 @@ const router = express.Router();
 const requerimientosController = require('../controllers/requerimientos.controller');
 
 const { verificarToken, esAdmin } = require('../middleware/auth.middleware');
+const { validarCamposRequeridos, validarIdParam } = require('../middleware/validator.middleware');
+
+const camposRequerimiento = ['fecha', 'mina_id', 'detalles'];
 
 // POST: Crear un nuevo requerimiento
-router.post('/', [verificarToken, esAdmin], requerimientosController.crearRequerimiento);
+router.post('/', [verificarToken, esAdmin, validarCamposRequeridos(camposRequerimiento)], requerimientosController.crearRequerimiento);
 
 // GET: Obtener historial de requerimientos
 router.get('/historial', verificarToken, requerimientosController.getHistorial);
@@ -17,15 +20,15 @@ router.get('/siguiente-codigo', verificarToken, requerimientosController.getSigu
 router.get('/historial/detallado', verificarToken, requerimientosController.getHistorialDetallado);
 
 // GET: Obtener detalles de un requerimiento específico
-router.get('/:id/detalles', verificarToken, requerimientosController.getDetalles);
+router.get('/:id/detalles', [verificarToken, validarIdParam], requerimientosController.getDetalles);
 
 // PUT: Actualizar un requerimiento existente
-router.put('/:id', [verificarToken, esAdmin], requerimientosController.actualizarRequerimiento);
+router.put('/:id', [verificarToken, esAdmin, validarIdParam, validarCamposRequeridos(camposRequerimiento)], requerimientosController.actualizarRequerimiento);
 
 // DELETE: Eliminar un requerimiento
-router.delete('/:id', [verificarToken, esAdmin], requerimientosController.eliminarRequerimiento);
+router.delete('/:id', [verificarToken, esAdmin, validarIdParam], requerimientosController.eliminarRequerimiento);
 
 // PUT: Forzar cierre (completado manual) de un requerimiento
-router.put('/:id/forzar-cierre', [verificarToken, esAdmin], requerimientosController.forzarCierreRequerimiento);
+router.put('/:id/forzar-cierre', [verificarToken, esAdmin, validarIdParam], requerimientosController.forzarCierreRequerimiento);
 
 module.exports = router;

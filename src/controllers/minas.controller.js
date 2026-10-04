@@ -1,19 +1,18 @@
 const db = require('../config/db');
 
 // Obtener todas las minas (activas o inactivas según query)
-const getMinas = async (req, res) => {
+const getMinas = async (req, res, next) => {
     try {
         const estado = (req.query.estado !== undefined && req.query.estado !== null && req.query.estado !== '') ? Number(req.query.estado) : 1;
         const [rows] = await db.query('SELECT * FROM minas WHERE estado = ? ORDER BY nombre ASC', [estado]);
         res.json(rows);
     } catch (error) {
-        console.error('Error al obtener minas:', error);
-        res.status(500).json({ mensaje: 'Error al obtener las minas' });
+        next(error);
     }
 };
 
 // Crear una nueva mina (o reactivar si ya existía inactiva)
-const crearMina = async (req, res) => {
+const crearMina = async (req, res, next) => {
     try {
         const { nombre, razon_social, ruc } = req.body;
         
@@ -47,13 +46,12 @@ const crearMina = async (req, res) => {
             id: resultado.insertId 
         });
     } catch (error) {
-        console.error('Error al crear mina:', error);
-        res.status(500).json({ mensaje: 'Error al crear la mina' });
+        next(error);
     }
 };
 
 // Actualizar una mina existente
-const actualizarMina = async (req, res) => {
+const actualizarMina = async (req, res, next) => {
     try {
         const { id } = req.params;
         const { nombre, razon_social, ruc } = req.body;
@@ -73,13 +71,12 @@ const actualizarMina = async (req, res) => {
         
         res.json({ mensaje: 'Mina actualizada correctamente' });
     } catch (error) {
-        console.error('Error al actualizar mina:', error);
-        res.status(500).json({ mensaje: 'Error al actualizar la mina' });
+        next(error);
     }
 };
 
 // Borrado inteligente (Físico si no tiene historial, Lógico si tiene transacciones)
-const desactivarMina = async (req, res) => {
+const desactivarMina = async (req, res, next) => {
     try {
         const { id } = req.params;
         
@@ -96,13 +93,12 @@ const desactivarMina = async (req, res) => {
             return res.json({ mensaje: 'Mina eliminada definitivamente', deleted: true });
         }
     } catch (error) {
-        console.error('Error al desactivar mina:', error);
-        res.status(500).json({ mensaje: 'Error al desactivar la mina' });
+        next(error);
     }
 };
 
 // Reactivar una mina desactivada
-const reactivarMina = async (req, res) => {
+const reactivarMina = async (req, res, next) => {
     try {
         const { id } = req.params;
         const [mina] = await db.query('SELECT id, nombre FROM minas WHERE id = ?', [id]);
@@ -116,8 +112,7 @@ const reactivarMina = async (req, res) => {
         await db.query('UPDATE minas SET estado = 1 WHERE id = ?', [id]);
         res.json({ mensaje: 'Mina reactivada correctamente' });
     } catch (error) {
-        console.error('Error al reactivar mina:', error);
-        res.status(500).json({ mensaje: 'Error al reactivar la mina' });
+        next(error);
     }
 };
 
