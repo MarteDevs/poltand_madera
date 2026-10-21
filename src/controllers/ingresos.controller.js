@@ -16,7 +16,8 @@ async function recalcularEstadoRequerimiento(conexion, requerimiento_id) {
         FROM requerimientos_detalle rd
         LEFT JOIN ingresos_detalle ind ON ind.requerimiento_detalle_id = rd.id
         WHERE rd.requerimiento_id = ?
-        GROUP BY rd.id, rd.cantidad
+        GROUP BY rd.id,
+                rd.cantidad
         HAVING faltante > 0
     `, [requerimiento_id]);
 
@@ -47,6 +48,7 @@ const getRequerimientosPendientes = async (req, res, next) => {
         const query = `
             SELECT 
                 rd.id AS requerimiento_detalle_id,
+                DATE_FORMAT(r.fecha, '%Y-%m-%d') AS fecha,
                 r.codigo_req,
                 m.nombre AS mina,
                 a.nombre AS articulo,
@@ -62,7 +64,8 @@ const getRequerimientosPendientes = async (req, res, next) => {
             LEFT JOIN ingresos_detalle ind ON ind.requerimiento_detalle_id = rd.id
             WHERE r.estado IN ('PENDIENTE', 'PARCIAL')
             GROUP BY 
-                rd.id, 
+                rd.id,
+                r.fecha, 
                 r.codigo_req, 
                 m.nombre,
                 a.nombre, 
@@ -289,7 +292,8 @@ const getDetalleIngreso = async (req, res, next) => {
                 ind.articulo_id,
                 ind.proveedor_id,
                 ind.mina_id,
-                COALESCE(r.codigo_req, 'EXTRA') AS codigo_req,
+                COALESCE(r.codigo_req,
+                'EXTRA') AS codigo_req,
                 COALESCE(a.nombre, a_extra.nombre) AS articulo,
                 COALESCE(p.nombre, p_extra.nombre) AS proveedor,
                 ind.cantidad_entregada,
@@ -331,7 +335,8 @@ const getHistorialIngresosDetallado = async (req, res, next) => {
                 i.vale,
                 COALESCE(i.tipo_pago, r.tipo_pago) AS tipo_pago,
                 i.observacion,
-                COALESCE(r.codigo_req, 'EXTRA') AS codigo_req,
+                COALESCE(r.codigo_req,
+                'EXTRA') AS codigo_req,
                 COALESCE(m.nombre, m_extra.nombre) AS mina,
                 COALESCE(a.nombre, a_extra.nombre) AS articulo,
                 COALESCE(p.nombre, p_extra.nombre) AS proveedor,
