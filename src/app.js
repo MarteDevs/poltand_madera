@@ -85,6 +85,8 @@ app.use('/api/minas', require('./routes/minas.routes'));
 app.use('/api/proveedores', require('./routes/proveedores.routes'));
 app.use('/api/supervisores', require('./routes/supervisores.routes'));
 app.use('/api/viajes', require('./routes/viajes.routes'));
+app.use('/api/depositos-ormasan', require('./routes/depositosOrmasan.routes'));
+app.use('/api/almacenes', require('./routes/depositosOrmasan.routes'));
 app.use('/api/usuarios', require('./routes/usuarios.routes'));
 
 // OPERACIONES

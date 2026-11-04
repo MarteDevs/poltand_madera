@@ -44,7 +44,6 @@ async function recalcularEstadoRequerimiento(conexion, requerimiento_id) {
 // ==============================================================================
 const getRequerimientosPendientes = async (req, res, next) => {
     try {
-        // Esta consulta es magia pura: Suma todo lo entregado y resta el total del pedido
         const query = `
             SELECT 
                 rd.id AS requerimiento_detalle_id,
@@ -83,13 +82,73 @@ const getRequerimientosPendientes = async (req, res, next) => {
 };
 
 // ==============================================================================
-// 2. CREAR EL INGRESO (Y actualizar estado automáticamente)
+// FUNCIÓN HELPER: Normalización de fecha y código seguro (evita años 0026 y desfase UTC)
 // ==============================================================================
-// Calcula el siguiente correlativo del día buscando el máximo real entre los
-// códigos existentes (no contando filas: un DELETE de un ingreso de en medio
-// del día no debe poder reciclar un correlativo ya usado por otro ingreso).
-// FOR UPDATE bloquea esas filas hasta el commit/rollback de la transacción
-// llamante para serializar inserciones concurrentes del mismo día.
+function normalizarFechaYCodigo(fechaInput) {
+    if (!fechaInput) {
+        const hoy = new Date();
+        const y = hoy.getFullYear();
+        const m = String(hoy.getMonth() + 1).padStart(2, '0');
+        const d = String(hoy.getDate()).padStart(2, '0');
+        return { fechaNormalizada: `${y}-${m}-${d}`, anioMesDia: `${y}${m}${d}` };
+    }
+
+    const str = String(fechaInput).trim();
+
+    // 1. Caso: DD/MM/YYYY o DD-MM-YYYY (ej: 18/10/2026)
+    const dmy4 = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+    if (dmy4) {
+        const d = dmy4[1].padStart(2, '0');
+        const m = dmy4[2].padStart(2, '0');
+        const y = dmy4[3];
+        return { fechaNormalizada: `${y}-${m}-${d}`, anioMesDia: `${y}${m}${d}` };
+    }
+
+    // 2. Caso: DD/MM/YY o DD-MM-YY (ej: 18/10/26 -> 2026-10-18)
+    const dmy2 = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2})$/);
+    if (dmy2) {
+        const d = dmy2[1].padStart(2, '0');
+        const m = dmy2[2].padStart(2, '0');
+        const y = `20${dmy2[3]}`;
+        return { fechaNormalizada: `${y}-${m}-${d}`, anioMesDia: `${y}${m}${d}` };
+    }
+
+    // 3. Caso: 00YY-MM-DD o 0YYY-MM-DD (ej: 0026-10-18 cuando escriben 26 en el selector HTML5)
+    const ymd00 = str.match(/^0{1,2}(\d{2})[-/](\d{1,2})[-/](\d{1,2})$/);
+    if (ymd00) {
+        const y = `20${ymd00[1]}`;
+        const m = ymd00[2].padStart(2, '0');
+        const d = ymd00[3].padStart(2, '0');
+        return { fechaNormalizada: `${y}-${m}-${d}`, anioMesDia: `${y}${m}${d}` };
+    }
+
+    // 4. Caso: YY-MM-DD (ej: 26-10-18)
+    const ymd2 = str.match(/^(\d{2})[-/](\d{1,2})[-/](\d{1,2})$/);
+    if (ymd2) {
+        const y = `20${ymd2[1]}`;
+        const m = ymd2[2].padStart(2, '0');
+        const d = ymd2[3].padStart(2, '0');
+        return { fechaNormalizada: `${y}-${m}-${d}`, anioMesDia: `${y}${m}${d}` };
+    }
+
+    // 5. Caso estándar: YYYY-MM-DD (ej: 2026-10-18)
+    const ymd4 = str.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
+    if (ymd4) {
+        let y = parseInt(ymd4[1], 10);
+        if (y < 100) y = 2000 + y;
+        const m = ymd4[2].padStart(2, '0');
+        const d = ymd4[3].padStart(2, '0');
+        return { fechaNormalizada: `${y}-${m}-${d}`, anioMesDia: `${y}${m}${d}` };
+    }
+
+    // Fallback: extraer sólo dígitos
+    const digits = str.replace(/\D/g, '');
+    return { fechaNormalizada: str, anioMesDia: digits || '20260101' };
+}
+
+// ==============================================================================
+// 2. CORRELATIVO DE INGRESO
+// ==============================================================================
 async function siguienteCorrelativoIngreso(conexion, prefijoDia) {
     const [codigosHoy] = await conexion.query(
         `SELECT codigo_ingreso FROM ingresos WHERE codigo_ingreso LIKE ? FOR UPDATE`,
@@ -106,54 +165,95 @@ async function siguienteCorrelativoIngreso(conexion, prefijoDia) {
     return (maxCorrelativo + 1).toString().padStart(3, '0');
 }
 
+// ==============================================================================
+// 3. CREAR EL INGRESO
+// ==============================================================================
 const crearIngreso = async (req, res, next) => {
-    let { fecha, viaje, viaje_id, vale, observacion, detalles, tipo_pago } = req.body;
+    let { 
+        fecha, viaje, viaje_id, vale, observacion, detalles, 
+        tipo_pago,
+        destino_tipo,
+        deposito_ormasan_id,
+        destino_proveedor_id
+    } = req.body;
 
     if (!detalles || detalles.length === 0) {
         return res.status(400).json({ mensaje: 'El ingreso debe tener al menos un artículo entregado.' });
     }
 
-    // Regla de negocio: DEPÓSITO y DIRECTO no tienen número de viaje
-    if (tipo_pago === 'DEPOSITO' || tipo_pago === 'DIRECTO') {
+    // Normalización de Fecha y Código (evita años 0026 y desfases de zona horaria)
+    const { fechaNormalizada, anioMesDia } = normalizarFechaYCodigo(fecha);
+    fecha = fechaNormalizada;
+
+    // Regla de Negocio de Destinos:
+    destino_tipo = destino_tipo || 'MINA';
+
+    if (destino_tipo === 'DEPOSITO_ORMASAN') {
         viaje = null;
         viaje_id = null;
+        destino_proveedor_id = null;
+    } else if (destino_tipo === 'DEPOSITO_PROVEEDOR') {
+        viaje = null;
+        viaje_id = null;
+        deposito_ormasan_id = null;
+    } else {
+        // 'MINA' (Flujo Normal con Camión)
+        destino_tipo = 'MINA';
+        deposito_ormasan_id = null;
+        destino_proveedor_id = null;
     }
-
-    const fechaActual = new Date(fecha);
-    const anioMesDia = `${fechaActual.getFullYear()}${(fechaActual.getMonth() + 1).toString().padStart(2, '0')}${fechaActual.getDate().toString().padStart(2, '0')}`;
-    const prefijoTipo = (tipo_pago === 'DEPOSITO') ? 'DEP' : (tipo_pago === 'DIRECTO' ? 'DIR' : null);
-    const viajeLimpio = prefijoTipo || (viaje ? viaje.replace(/\s+/g, '-').toUpperCase() : 'SV'); // SV = Sin Viaje
+    
+    let prefijoViaje;
+    if (destino_tipo === 'DEPOSITO_ORMASAN') {
+        prefijoViaje = 'DEP-ORM';
+    } else if (destino_tipo === 'DEPOSITO_PROVEEDOR') {
+        prefijoViaje = 'DEP-PROV';
+    } else if (tipo_pago === 'DIRECTO') {
+        prefijoViaje = viaje ? `DIR-${viaje.replace(/\s+/g, '-').toUpperCase()}` : 'DIR';
+    } else {
+        prefijoViaje = viaje ? viaje.replace(/\s+/g, '-').toUpperCase() : 'SV';
+    }
     const prefijoDia = `ENT-${anioMesDia}-`;
 
     const MAX_INTENTOS = 3;
     for (let intento = 1; intento <= MAX_INTENTOS; intento++) {
         const conexion = await db.getConnection();
         try {
-            await conexion.beginTransaction(); // 🛡️ Iniciamos transacción
+            await conexion.beginTransaction();
 
-            // 1. Generar Código de Ingreso (Ej: ENT-20260403-V123-003)
+            // 1. Generar Código de Ingreso
             const correlativo = await siguienteCorrelativoIngreso(conexion, prefijoDia);
-            const codigo_ingreso = `${prefijoDia}${viajeLimpio}-${correlativo}`;
+            const codigo_ingreso = `${prefijoDia}${prefijoViaje}-${correlativo}`;
 
             // 2. Insertar CABECERA del ingreso
             const [resCabecera] = await conexion.query(
-                `INSERT INTO ingresos (codigo_ingreso, fecha, viaje, viaje_id, vale, observacion, tipo_pago)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-                [codigo_ingreso, fecha, viaje || null, viaje_id || null, vale, observacion, tipo_pago || null]
+                `INSERT INTO ingresos 
+                 (codigo_ingreso, fecha, viaje, viaje_id, vale, observacion, tipo_pago, destino_tipo, deposito_ormasan_id, destino_proveedor_id)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                [
+                    codigo_ingreso, 
+                    fecha, 
+                    viaje || null, 
+                    viaje_id || null, 
+                    vale, 
+                    observacion, 
+                    tipo_pago || null,
+                    destino_tipo,
+                    deposito_ormasan_id || null,
+                    destino_proveedor_id || null
+                ]
             );
             const ingreso_id = resCabecera.insertId;
 
             // 3. Insertar DETALLES de la entrega
             for (const item of detalles) {
                 if (item.requerimiento_detalle_id) {
-                    // ITEM NORMAL (Con Requerimiento)
                     await conexion.query(
                         `INSERT INTO ingresos_detalle (ingreso_id, requerimiento_detalle_id, cantidad_entregada, es_extra)
                          VALUES (?, ?, ?, 0)`,
                         [ingreso_id, item.requerimiento_detalle_id, item.cantidad_entregada]
                     );
                 } else {
-                    // ITEM EXTRA (Sin Requerimiento)
                     await conexion.query(
                         `INSERT INTO ingresos_detalle
                          (ingreso_id, articulo_id, proveedor_id, mina_id, cantidad_entregada, precio_proveedor, precio_mina, es_extra)
@@ -171,29 +271,23 @@ const crearIngreso = async (req, res, next) => {
                 }
             }
 
-            // ======================================================================
-            // 4. MAGIA: ACTUALIZAR ESTADO DEL REQUERIMIENTO (¿Ya se completó?)
-            // ======================================================================
-
-            // A. Extraemos solo los IDs de los detalles de requerimiento REALES (no nulos)
+            // 4. Actualizar Estado de Requerimientos
             const reqDetIds = detalles
                 .map(d => d.requerimiento_detalle_id)
                 .filter(id => id != null);
 
             if (reqDetIds.length > 0) {
-                // B. Buscamos a qué "Cabeceras de Requerimiento" pertenecen esos detalles
                 const [reqsAfectados] = await conexion.query(
                     `SELECT DISTINCT requerimiento_id FROM requerimientos_detalle WHERE id IN (?)`,
                     [reqDetIds]
                 );
 
-                // C. Por cada requerimiento afectado, verificamos si aún tiene faltantes
                 for (const r of reqsAfectados) {
                     await recalcularEstadoRequerimiento(conexion, r.requerimiento_id);
                 }
             }
 
-            await conexion.commit(); // ✅ Confirmamos transacción
+            await conexion.commit();
 
             return res.status(201).json({
                 mensaje: 'Ingreso registrado correctamente. Faltantes y estados actualizados.',
@@ -201,10 +295,7 @@ const crearIngreso = async (req, res, next) => {
             });
 
         } catch (error) {
-            await conexion.rollback(); // ❌ Revertimos si hay error
-            // Dos requests concurrentes pudieron generar el mismo codigo_ingreso
-            // (requiere UNIQUE KEY en esa columna): reintentamos con un nuevo
-            // correlativo en vez de fallar la petición del usuario.
+            await conexion.rollback();
             const esDuplicadoDeCodigo = error.code === 'ER_DUP_ENTRY' && /codigo_ingreso/i.test(error.message || '');
             if (esDuplicadoDeCodigo && intento < MAX_INTENTOS) {
                 continue;
@@ -217,7 +308,7 @@ const crearIngreso = async (req, res, next) => {
 };
 
 // ==============================================================================
-// 3. HISTORIAL DE INGRESOS (Lista de todos los viajes registrados)
+// 4. HISTORIAL DE INGRESOS (Lista con Destino y Ordenamiento Optimizado)
 // ==============================================================================
 const getHistorialIngresos = async (req, res, next) => {
     try {
@@ -229,6 +320,18 @@ const getHistorialIngresos = async (req, res, next) => {
                 i.viaje,
                 i.vale,
                 i.observacion,
+                COALESCE(i.destino_tipo, 'MINA') AS destino_tipo,
+                i.deposito_ormasan_id,
+                i.destino_proveedor_id,
+                dep_orm.nombre AS deposito_ormasan_nombre,
+                p_dest.nombre AS destino_proveedor_nombre,
+                CASE 
+                    WHEN i.destino_tipo = 'DEPOSITO_ORMASAN' THEN CONCAT('DEP. ORMASAN', IF(dep_orm.nombre IS NOT NULL, CONCAT(': ', dep_orm.nombre), ''))
+                    WHEN i.destino_tipo = 'DEPOSITO_PROVEEDOR' THEN CONCAT('DEP. PROV', IF(p_dest.nombre IS NOT NULL, CONCAT(': ', p_dest.nombre), ''))
+                    WHEN i.destino_tipo = 'MINA' THEN 'A MINA'
+                    WHEN i.tipo_pago = 'DEPOSITO' THEN 'DEPÓSITO'
+                    ELSE 'A MINA'
+                END AS destino_texto,
                 COUNT(ind.id) AS total_items,
                 COALESCE(SUM(ind.cantidad_entregada), 0) AS total_entregado,
                 COALESCE(SUM(ind.cantidad_entregada * COALESCE(rd.precio_proveedor, ind.precio_proveedor)), 0) AS total_proveedor,
@@ -266,11 +369,28 @@ const getHistorialIngresos = async (req, res, next) => {
                 ) AS proveedores,
                 COALESCE(i.tipo_pago, MAX(req.tipo_pago)) AS tipo_pago
             FROM ingresos i
+            LEFT JOIN depositos_ormasan dep_orm ON dep_orm.id = i.deposito_ormasan_id
+            LEFT JOIN proveedores p_dest ON p_dest.id = i.destino_proveedor_id
             LEFT JOIN ingresos_detalle ind ON ind.ingreso_id = i.id
             LEFT JOIN requerimientos_detalle rd ON rd.id = ind.requerimiento_detalle_id
             LEFT JOIN requerimientos req ON req.id = rd.requerimiento_id
-            GROUP BY i.id, i.codigo_ingreso, i.fecha, i.viaje, i.vale, i.observacion
-            ORDER BY i.fecha DESC, i.id DESC
+            GROUP BY 
+                i.id, 
+                i.codigo_ingreso, 
+                i.fecha, 
+                i.viaje, 
+                i.vale, 
+                i.observacion, 
+                i.tipo_pago,
+                i.destino_tipo,
+                i.deposito_ormasan_id,
+                i.destino_proveedor_id,
+                dep_orm.nombre,
+                p_dest.nombre
+            ORDER BY 
+                i.fecha DESC, 
+                CAST(NULLIF(REGEXP_REPLACE(i.vale, '[^0-9]', ''), '') AS UNSIGNED) DESC, 
+                i.id DESC
         `;
         const [rows] = await db.query(query);
         res.json(rows);
@@ -280,7 +400,7 @@ const getHistorialIngresos = async (req, res, next) => {
 };
 
 // ==============================================================================
-// 4. DETALLE DE UN INGRESO ESPECÍFICO (Qué artículos llegaron en ese viaje)
+// 5. DETALLE DE UN INGRESO ESPECÍFICO
 // ==============================================================================
 const getDetalleIngreso = async (req, res, next) => {
     try {
@@ -292,8 +412,7 @@ const getDetalleIngreso = async (req, res, next) => {
                 ind.articulo_id,
                 ind.proveedor_id,
                 ind.mina_id,
-                COALESCE(r.codigo_req,
-                'EXTRA') AS codigo_req,
+                COALESCE(r.codigo_req, 'EXTRA') AS codigo_req,
                 COALESCE(a.nombre, a_extra.nombre) AS articulo,
                 COALESCE(p.nombre, p_extra.nombre) AS proveedor,
                 ind.cantidad_entregada,
@@ -323,20 +442,22 @@ const getDetalleIngreso = async (req, res, next) => {
 };
 
 // ==============================================================================
-// 5. HISTORIAL DE INGRESOS DETALLADO (Para Excel)
+// 6. EXPORTAR DETALLE COMPLETO
 // ==============================================================================
 const getHistorialIngresosDetallado = async (req, res, next) => {
     try {
         const query = `
             SELECT 
+                i.id AS ingreso_id,
                 i.codigo_ingreso,
-                DATE_FORMAT(i.fecha, '%Y-%m-%d') AS fecha_ingreso,
+                DATE_FORMAT(i.fecha, '%Y-%m-%d') AS fecha,
                 i.viaje,
                 i.vale,
-                COALESCE(i.tipo_pago, r.tipo_pago) AS tipo_pago,
                 i.observacion,
-                COALESCE(r.codigo_req,
-                'EXTRA') AS codigo_req,
+                COALESCE(i.destino_tipo, 'MINA') AS destino_tipo,
+                i.tipo_pago,
+                ind.id AS detalle_id,
+                COALESCE(r.codigo_req, 'EXTRA') AS codigo_req,
                 COALESCE(m.nombre, m_extra.nombre) AS mina,
                 COALESCE(a.nombre, a_extra.nombre) AS articulo,
                 COALESCE(p.nombre, p_extra.nombre) AS proveedor,
@@ -367,7 +488,7 @@ const getHistorialIngresosDetallado = async (req, res, next) => {
 };
 
 // ==============================================================================
-// 6. ELIMINAR INGRESO
+// 7. ELIMINAR INGRESO
 // ==============================================================================
 const eliminarIngreso = async (req, res, next) => {
     const conexion = await db.getConnection();
@@ -376,7 +497,6 @@ const eliminarIngreso = async (req, res, next) => {
 
         await conexion.beginTransaction();
 
-        // 1. Identificar requerimientos afectados ANTES de borrar el ingreso
         const [reqsAfectados] = await conexion.query(`
             SELECT DISTINCT rd.requerimiento_id 
             FROM ingresos_detalle ind
@@ -384,7 +504,6 @@ const eliminarIngreso = async (req, res, next) => {
             WHERE ind.ingreso_id = ?
         `, [id]);
 
-        // 2. Eliminar el ingreso (los detalles se borran en cascada por la FK)
         const [result] = await conexion.query('DELETE FROM ingresos WHERE id = ?', [id]);
         
         if (result.affectedRows === 0) {
@@ -392,7 +511,6 @@ const eliminarIngreso = async (req, res, next) => {
             return res.status(404).json({ mensaje: 'Ingreso no encontrado' });
         }
 
-        // 3. Recalcular el estado de los requerimientos afectados
         if (reqsAfectados.length > 0) {
             for (const r of reqsAfectados) {
                 await recalcularEstadoRequerimiento(conexion, r.requerimiento_id);
@@ -411,27 +529,46 @@ const eliminarIngreso = async (req, res, next) => {
 };
 
 // ==============================================================================
-// 7. ACTUALIZAR (EDITAR) INGRESO
+// 8. ACTUALIZAR (EDITAR) INGRESO
 // ==============================================================================
 const actualizarIngreso = async (req, res, next) => {
     const conexion = await db.getConnection();
     try {
         const { id } = req.params;
-        let { fecha, viaje, viaje_id, vale, observacion, detalles, tipo_pago } = req.body;
+        let { 
+            fecha, viaje, viaje_id, vale, observacion, detalles, 
+            tipo_pago,
+            destino_tipo,
+            deposito_ormasan_id,
+            destino_proveedor_id
+        } = req.body;
 
         if (!detalles || detalles.length === 0) {
             return res.status(400).json({ mensaje: 'El ingreso debe tener al menos un artículo entregado.' });
         }
 
-        // Regla de negocio: DEPÓSITO y DIRECTO no tienen número de viaje
-        if (tipo_pago === 'DEPOSITO' || tipo_pago === 'DIRECTO') {
+        // Normalización de fecha segura
+        const { fechaNormalizada } = normalizarFechaYCodigo(fecha);
+        fecha = fechaNormalizada;
+
+        destino_tipo = destino_tipo || 'MINA';
+        if (destino_tipo === 'DEPOSITO_ORMASAN') {
             viaje = null;
             viaje_id = null;
+            destino_proveedor_id = null;
+        } else if (destino_tipo === 'DEPOSITO_PROVEEDOR') {
+            viaje = null;
+            viaje_id = null;
+            deposito_ormasan_id = null;
+        } else {
+            destino_tipo = 'MINA';
+            deposito_ormasan_id = null;
+            destino_proveedor_id = null;
         }
 
         await conexion.beginTransaction();
 
-        // 1. Obtener requerimientos afectados por los detalles ACTUALES (antes de borrar)
+        // 1. Obtener requerimientos afectados actuales
         const [reqsAfectadosViejos] = await conexion.query(`
             SELECT DISTINCT rd.requerimiento_id 
             FROM ingresos_detalle ind
@@ -441,24 +578,35 @@ const actualizarIngreso = async (req, res, next) => {
 
         // 2. Actualizar cabecera
         await conexion.query(
-            `UPDATE ingresos SET fecha = ?, viaje = ?, viaje_id = ?, vale = ?, observacion = ?, tipo_pago = ? WHERE id = ?`,
-            [fecha, viaje || null, viaje_id || null, vale, observacion, tipo_pago || null, id]
+            `UPDATE ingresos 
+             SET fecha = ?, viaje = ?, viaje_id = ?, vale = ?, observacion = ?, tipo_pago = ?, destino_tipo = ?, deposito_ormasan_id = ?, destino_proveedor_id = ?
+             WHERE id = ?`,
+            [
+                fecha, 
+                viaje || null, 
+                viaje_id || null, 
+                vale, 
+                observacion, 
+                tipo_pago || null, 
+                destino_tipo, 
+                deposito_ormasan_id || null, 
+                destino_proveedor_id || null, 
+                id
+            ]
         );
 
-        // 3. Borrar detalles actuales (lo más fácil para reconstruir todo con o sin extras)
+        // 3. Borrar detalles viejos
         await conexion.query(`DELETE FROM ingresos_detalle WHERE ingreso_id = ?`, [id]);
 
-        // 4. Insertar los NUEVOS detalles
+        // 4. Insertar detalles nuevos
         for (const item of detalles) {
             if (item.requerimiento_detalle_id) {
-                // Normal
                 await conexion.query(
                     `INSERT INTO ingresos_detalle (ingreso_id, requerimiento_detalle_id, cantidad_entregada, es_extra) 
                      VALUES (?, ?, ?, 0)`,
                     [id, item.requerimiento_detalle_id, item.cantidad_entregada]
                 );
             } else {
-                // Extra
                 await conexion.query(
                     `INSERT INTO ingresos_detalle 
                      (ingreso_id, articulo_id, proveedor_id, mina_id, cantidad_entregada, precio_proveedor, precio_mina, es_extra) 
@@ -476,7 +624,7 @@ const actualizarIngreso = async (req, res, next) => {
             }
         }
 
-        // 5. Obtener requerimientos afectados por los NUEVOS detalles
+        // 5. Obtener requerimientos afectados nuevos
         const reqDetIdsNuevos = detalles.map(d => d.requerimiento_detalle_id).filter(i => i != null);
         let reqsAfectadosNuevos = [];
         if (reqDetIdsNuevos.length > 0) {
@@ -487,13 +635,12 @@ const actualizarIngreso = async (req, res, next) => {
             reqsAfectadosNuevos = rows;
         }
 
-        // 6. Unir todos los IDs de requerimientos afectados (viejos y nuevos) para recalcular
+        // 6. Recalcular saldos
         const todosLosReqs = new Set([
             ...reqsAfectadosViejos.map(r => r.requerimiento_id),
             ...reqsAfectadosNuevos.map(r => r.requerimiento_id)
         ]);
 
-        // 7. Recalcular estado de cada requerimiento afectado
         for (const reqId of todosLosReqs) {
             await recalcularEstadoRequerimiento(conexion, reqId);
         }
