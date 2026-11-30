@@ -142,3 +142,4 @@ Thumbs.db
 *.sql
 
 *.vba
+.codebase-memory/

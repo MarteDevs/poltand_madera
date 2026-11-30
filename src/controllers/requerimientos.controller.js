@@ -1,4 +1,5 @@
 const requerimientosService = require('../services/requerimientos.service');
+const parseoIAService = require('../services/parseoIA.service');
 const pool = require('../config/db');
 
 const crearRequerimiento = async (req, res, next) => {
@@ -13,6 +14,9 @@ const crearRequerimiento = async (req, res, next) => {
             codigo_req: result.codigo
         });
     } catch (error) {
+        if (error.code === 'ER_NO_REFERENCED_ROW_2') {
+            return res.status(400).json({ mensaje: 'Mina, supervisor, artículo o proveedor no válido.' });
+        }
         next(error);
     }
 };
@@ -42,27 +46,7 @@ const getHistorial = async (req, res, next) => {
 const getDetalles = async (req, res, next) => {
     try {
         const { id } = req.params;
-        // Mantenemos la query aquí o la movemos al service si es muy compleja. 
-        // Para consistencia, usemos el service.
-        const [rows] = await require('../config/db').query(`
-            SELECT 
-                rd.id, 
-                a.nombre AS articulo, 
-                p.nombre AS proveedor, 
-                rd.cantidad AS pedido,
-                rd.precio_proveedor,
-                rd.precio_mina,
-                rd.articulo_id,
-                rd.proveedor_id,
-                COALESCE(SUM(ind.cantidad_entregada), 0) AS entregado,
-                (rd.cantidad - COALESCE(SUM(ind.cantidad_entregada), 0)) AS faltante
-            FROM requerimientos_detalle rd
-            JOIN articulos a ON rd.articulo_id = a.id
-            JOIN proveedores p ON rd.proveedor_id = p.id
-            LEFT JOIN ingresos_detalle ind ON ind.requerimiento_detalle_id = rd.id
-            WHERE rd.requerimiento_id = ?
-            GROUP BY rd.id, a.nombre, p.nombre, rd.cantidad, rd.precio_proveedor, rd.precio_mina
-        `, [id]);
+        const rows = await requerimientosService.getDetalles(id);
         res.json(rows);
     } catch (error) {
         next(error);
@@ -71,35 +55,7 @@ const getDetalles = async (req, res, next) => {
 
 const getHistorialDetallado = async (req, res, next) => {
     try {
-        const [rows] = await require('../config/db').query(`
-            SELECT 
-                r.codigo_req, 
-                DATE_FORMAT(r.fecha, '%Y-%m-%d') as fecha, 
-                m.nombre AS mina, 
-                COALESCE(s.nombre, 'Sin asignar') AS supervisor, 
-                r.tipo_pago,
-                r.estado,
-                a.nombre AS articulo, 
-                p.nombre AS proveedor, 
-                rd.cantidad AS pedido,
-                COALESCE(SUM(ind.cantidad_entregada), 0) AS entregado,
-                (rd.cantidad - COALESCE(SUM(ind.cantidad_entregada), 0)) AS faltante,
-                rd.precio_proveedor,
-                rd.precio_mina,
-                (rd.cantidad * rd.precio_proveedor) AS total_proveedor_linea,
-                (rd.cantidad * rd.precio_mina) AS total_mina_linea
-            FROM requerimientos r
-            JOIN minas m ON r.mina_id = m.id
-            LEFT JOIN supervisor s ON r.supervisor_id = s.id
-            JOIN requerimientos_detalle rd ON rd.requerimiento_id = r.id
-            JOIN articulos a ON rd.articulo_id = a.id
-            JOIN proveedores p ON rd.proveedor_id = p.id
-            LEFT JOIN ingresos_detalle ind ON ind.requerimiento_detalle_id = rd.id
-            GROUP BY 
-                r.id, r.codigo_req, r.fecha, m.nombre, s.nombre, r.tipo_pago, r.estado,
-                rd.id, a.nombre, p.nombre, rd.cantidad, rd.precio_proveedor, rd.precio_mina
-            ORDER BY r.fecha DESC, r.codigo_req DESC, a.nombre ASC
-        `);
+        const rows = await requerimientosService.getHistorialDetallado();
         res.json(rows);
     } catch (error) {
         next(error);
@@ -118,6 +74,9 @@ const actualizarRequerimiento = async (req, res, next) => {
         await requerimientosService.update(id, { fecha, mina_id, supervisor_id, tipo_pago, detalles });
         res.json({ mensaje: 'Requerimiento actualizado con éxito' });
     } catch (error) {
+        if (error.code === 'ER_NO_REFERENCED_ROW_2') {
+            return res.status(400).json({ mensaje: 'Mina, supervisor, artículo o proveedor no válido.' });
+        }
         next(error);
     }
 };
@@ -142,6 +101,31 @@ const forzarCierreRequerimiento = async (req, res, next) => {
     }
 };
 
+const parsearMensajeIA = async (req, res, next) => {
+    try {
+        const { texto, imagen_base64 } = req.body;
+
+        if (!texto && !imagen_base64) {
+            return res.status(400).json({ mensaje: 'Debes enviar "texto" o "imagen_base64".' });
+        }
+
+        if (imagen_base64) {
+            const tamanioBytes = Buffer.byteLength(imagen_base64, 'base64');
+            if (tamanioBytes > 8 * 1024 * 1024) {
+                return res.status(400).json({ mensaje: 'La imagen supera el tamaño máximo permitido (8MB).' });
+            }
+        }
+
+        const resultado = await parseoIAService.parsear({ texto, imagenBase64: imagen_base64 });
+        res.json(resultado);
+    } catch (error) {
+        if (error.statusCode) {
+            return res.status(error.statusCode).json({ mensaje: error.message });
+        }
+        next(error);
+    }
+};
+
 module.exports = {
     crearRequerimiento,
     getHistorial,
@@ -150,5 +134,6 @@ module.exports = {
     actualizarRequerimiento,
     eliminarRequerimiento,
     getSiguienteCodigo,
-    forzarCierreRequerimiento
+    forzarCierreRequerimiento,
+    parsearMensajeIA
 };

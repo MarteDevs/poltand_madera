@@ -1,8 +1,17 @@
+const logger = require('../config/logger');
+
+// Se calcula una sola vez al cargar el módulo, no en cada request.
+const API_KEY_ESPERADA = process.env.REPORT_API_KEY;
+if (!API_KEY_ESPERADA) {
+    logger.warn('REPORT_API_KEY no está configurada: las rutas protegidas por API Key rechazarán todas las peticiones.');
+}
+
 const validarApiKey = (req, res, next) => {
-    // La clave esperada puede configurarse en el archivo .env, 
-    // pero por si acaso, dejamos una por defecto si no está.
-    const API_KEY_ESPERADA = process.env.REPORT_API_KEY || 'madera-reportes-123456';
-    
+    // Sin clave configurada, no hay nada válido que comparar: rechazar siempre (fail-closed).
+    if (!API_KEY_ESPERADA) {
+        return res.status(403).json({ mensaje: 'API Key no configurada en el servidor.' });
+    }
+
     // Buscar la clave en la cabecera 'x-api-key'
     const apiKeyEnviada = req.header('x-api-key');
 

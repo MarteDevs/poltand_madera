@@ -29,7 +29,46 @@ const validarIdParam = (req, res, next) => {
     next();
 };
 
+/**
+ * Valida que `detalles` sea un array no vacío y que cada línea tenga
+ * ids e importes numéricos válidos (frontera de confianza real: acá
+ * entran tanto los datos tipeados a mano en la web como, a futuro,
+ * los que resuelva el parseo por IA).
+ */
+const validarDetalles = (req, res, next) => {
+    const { detalles } = req.body;
+
+    if (!Array.isArray(detalles) || detalles.length === 0) {
+        return res.status(400).json({ mensaje: 'El requerimiento debe tener al menos un artículo.' });
+    }
+
+    const esEnteroPositivo = (v) => Number.isInteger(v) && v > 0;
+    const esNumeroPositivo = (v) => typeof v === 'number' && !isNaN(v) && v > 0;
+
+    for (let i = 0; i < detalles.length; i++) {
+        const d = detalles[i];
+        if (!esEnteroPositivo(d.articulo_id)) {
+            return res.status(400).json({ mensaje: `Línea ${i + 1}: articulo_id inválido.` });
+        }
+        if (!esEnteroPositivo(d.proveedor_id)) {
+            return res.status(400).json({ mensaje: `Línea ${i + 1}: proveedor_id inválido.` });
+        }
+        if (!esNumeroPositivo(d.cantidad)) {
+            return res.status(400).json({ mensaje: `Línea ${i + 1}: cantidad inválida.` });
+        }
+        if (!esNumeroPositivo(d.precio_proveedor)) {
+            return res.status(400).json({ mensaje: `Línea ${i + 1}: precio_proveedor debe ser mayor a 0.` });
+        }
+        if (!esNumeroPositivo(d.precio_mina)) {
+            return res.status(400).json({ mensaje: `Línea ${i + 1}: precio_mina debe ser mayor a 0.` });
+        }
+    }
+
+    next();
+};
+
 module.exports = {
     validarCamposRequeridos,
-    validarIdParam
+    validarIdParam,
+    validarDetalles
 };

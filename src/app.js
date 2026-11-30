@@ -52,6 +52,11 @@ app.use('/api/', limitadorGlobal); // Aplicarlo solo a nuestras rutas API
 
 // Middlewares (Configuraciones base)
 app.use(morgan('combined', { stream: logger.stream })); // Winston HTTP logging
+
+// Límite de body ampliado solo para el endpoint que recibe fotos en base64
+// (el límite global de abajo es 100kb, insuficiente para una imagen)
+app.use('/api/requerimientos/parsear-ia', express.json({ limit: '12mb' }));
+
 app.use(express.json()); // Permite recibir datos en formato JSON
 
 // 4. Prevenir HTTP Parameter Pollution (Debe ir después del body-parser/express.json)
