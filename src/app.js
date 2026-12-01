@@ -101,6 +101,9 @@ app.use('/api/requerimientos', require('./routes/requerimientos.routes'));
 // RUTAS DE INGRESOS (Protegidas)
 app.use('/api/ingresos', require('./routes/ingresos.routes'));
 
+// LICENCIAS MULTI-PROGRAMA (Control de PCs / HWID)
+app.use('/api/licencias', require('./routes/licencias.routes'));
+
 // =====================================
 // 🛡️ MANEJO DE ERRORES (Al final)
 // =====================================
