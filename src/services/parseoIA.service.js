@@ -1,8 +1,16 @@
 const OpenAI = require('openai');
 const pool = require('../config/db');
+const logger = require('../config/logger');
 
 const MODEL = 'gpt-4o-mini';
-const client = new OpenAI();
+let client = null;
+
+function getClient() {
+    if (!client) {
+        client = new OpenAI();
+    }
+    return client;
+}
 
 const nullable = (tipo) => ({ type: [tipo, 'null'] });
 
@@ -33,13 +41,14 @@ const SCHEMA = {
 };
 
 async function obtenerCatalogoCompleto() {
-    const [[articulos], [minas], [proveedores], [supervisores]] = await Promise.all([
+    // El modelo nunca decide proveedor (ver construirPrompt), así que no hace
+    // falta traerlo acá.
+    const [[articulos], [minas], [supervisores]] = await Promise.all([
         pool.query('SELECT id, nombre FROM articulos WHERE estado = 1'),
         pool.query('SELECT id, nombre FROM minas WHERE estado = 1'),
-        pool.query('SELECT id, nombre FROM proveedores WHERE estado = 1'),
         pool.query('SELECT id, nombre FROM supervisor WHERE estado = 1')
     ]);
-    return { articulos, minas, proveedores, supervisores };
+    return { articulos, minas, supervisores };
 }
 
 function formatearCatalogo(catalogo) {
@@ -116,7 +125,7 @@ async function parsear({ texto, imagenBase64 }) {
 
     let response;
     try {
-        response = await client.chat.completions.create({
+        response = await getClient().chat.completions.create({
             model: MODEL,
             max_completion_tokens: 2000,
             messages: [{ role: 'user', content }],
@@ -126,12 +135,24 @@ async function parsear({ texto, imagenBase64 }) {
             }
         });
     } catch (error) {
+        logger.error(`Error llamando a OpenAI en parseoIA: ${error.message}`);
         const errorApi = new Error('No se pudo contactar el servicio de IA.');
         errorApi.statusCode = 502;
         throw errorApi;
     }
 
-    const resultado = JSON.parse(response.choices[0].message.content);
+    const contenido = response.choices[0]?.message?.content;
+    let resultado;
+    try {
+        resultado = JSON.parse(contenido);
+    } catch {
+        resultado = null;
+    }
+    if (!resultado) {
+        const errorRespuesta = new Error('El servicio de IA no devolvió una respuesta válida (puede haber sido bloqueada por el filtro de contenido).');
+        errorRespuesta.statusCode = 502;
+        throw errorRespuesta;
+    }
 
     return postValidar(resultado, catalogo);
 }

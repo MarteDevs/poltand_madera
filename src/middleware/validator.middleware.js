@@ -43,7 +43,10 @@ const validarDetalles = (req, res, next) => {
     }
 
     const esEnteroPositivo = (v) => Number.isInteger(v) && v > 0;
-    const esNumeroPositivo = (v) => typeof v === 'number' && !isNaN(v) && v > 0;
+    // Number.isFinite (no solo typeof+isNaN) para rechazar Infinity: JSON
+    // permite literales como 1e400 que JSON.parse convierte a Infinity, y
+    // eso pasaba la validación para terminar rompiendo el INSERT en MySQL.
+    const esNumeroPositivo = (v) => Number.isFinite(v) && v > 0;
 
     for (let i = 0; i < detalles.length; i++) {
         const d = detalles[i];

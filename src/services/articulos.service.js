@@ -54,35 +54,45 @@ class ArticulosService extends BaseCatalogService {
         return result;
     }
 
-    async create({ codigo, nombre, precio_proveedor, precio_mina }) {
-        if (codigo) {
-            // Verificar si ya existe un artículo con ese código
-            const [existente] = await pool.query(
-                `SELECT id, estado FROM articulos WHERE codigo = ?`,
-                [codigo]
-            );
+    /**
+     * Crea un artículo con código autoincremental (nunca se acepta del
+     * cliente): bloquea el código numérico más alto existente y asigna el
+     * siguiente, reintentando ante una colisión de concurrencia (mismo
+     * patrón que requerimientos.service.js#generarCodigo).
+     */
+    async create({ nombre, precio_proveedor, precio_mina }) {
+        const MAX_INTENTOS = 3;
+        for (let intento = 1; intento <= MAX_INTENTOS; intento++) {
+            const conexion = await pool.getConnection();
+            try {
+                await conexion.beginTransaction();
 
-            if (existente.length > 0) {
-                if (existente[0].estado === 1) {
-                    const err = new Error('El código de artículo ya existe');
-                    err.code = 'ER_DUP_ENTRY';
-                    throw err;
-                } else {
-                    // Si estaba desactivado, reactivar y actualizar sus datos
-                    await pool.query(
-                        `UPDATE articulos SET nombre = ?, precio_proveedor = ?, precio_mina = ?, estado = 1 WHERE id = ?`,
-                        [nombre, precio_proveedor, precio_mina, existente[0].id]
-                    );
-                    return existente[0].id;
+                const [rows] = await conexion.query(
+                    `SELECT codigo FROM articulos
+                     WHERE codigo REGEXP '^[0-9]+$'
+                     ORDER BY CAST(codigo AS UNSIGNED) DESC LIMIT 1
+                     FOR UPDATE`
+                );
+                const siguienteCodigo = rows.length > 0 ? (parseInt(rows[0].codigo, 10) + 1) : 1;
+                const codigo = String(siguienteCodigo);
+
+                const [result] = await conexion.query(
+                    `INSERT INTO articulos (codigo, nombre, precio_proveedor, precio_mina, estado) VALUES (?, ?, ?, ?, 1)`,
+                    [codigo, nombre, precio_proveedor, precio_mina]
+                );
+
+                await conexion.commit();
+                return result.insertId;
+            } catch (error) {
+                await conexion.rollback();
+                if (error.code === 'ER_DUP_ENTRY' && intento < MAX_INTENTOS) {
+                    continue;
                 }
+                throw error;
+            } finally {
+                conexion.release();
             }
         }
-
-        const [result] = await pool.query(
-            `INSERT INTO articulos (codigo, nombre, precio_proveedor, precio_mina, estado) VALUES (?, ?, ?, ?, 1)`,
-            [codigo, nombre, precio_proveedor, precio_mina]
-        );
-        return result.insertId;
     }
 
     async delete(id) {

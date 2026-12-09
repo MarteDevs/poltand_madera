@@ -69,12 +69,13 @@ const clonarPrecios = async (req, res, next) => {
 
 const crearArticulo = async (req, res, next) => {
     try {
-        const { codigo, nombre, precio_proveedor, precio_mina } = req.body;
-        const id = await articulosService.create({ codigo, nombre, precio_proveedor, precio_mina });
+        // El código se asigna automáticamente en el service; nunca se acepta del cliente.
+        const { nombre, precio_proveedor, precio_mina } = req.body;
+        const id = await articulosService.create({ nombre, precio_proveedor, precio_mina });
         res.status(201).json({ mensaje: 'Artículo creado', id });
     } catch (error) {
         if (error.code === 'ER_DUP_ENTRY') {
-            return res.status(400).json({ mensaje: 'El código de artículo ya existe' });
+            return res.status(500).json({ mensaje: 'No se pudo generar un código único para el artículo, intenta de nuevo.' });
         }
         next(error);
     }
@@ -83,8 +84,9 @@ const crearArticulo = async (req, res, next) => {
 const actualizarArticulo = async (req, res, next) => {
     try {
         const { id } = req.params;
-        const { codigo, nombre, precio_proveedor, precio_mina } = req.body;
-        await articulosService.update(id, { codigo, nombre, precio_proveedor, precio_mina });
+        // El código es inmutable una vez asignado: se ignora aunque el cliente lo envíe.
+        const { nombre, precio_proveedor, precio_mina } = req.body;
+        await articulosService.update(id, { nombre, precio_proveedor, precio_mina });
         res.json({ mensaje: 'Artículo actualizado' });
     } catch (error) {
         next(error);

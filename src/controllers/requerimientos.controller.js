@@ -103,7 +103,8 @@ const forzarCierreRequerimiento = async (req, res, next) => {
 
 const parsearMensajeIA = async (req, res, next) => {
     try {
-        const { texto, imagen_base64 } = req.body;
+        const texto = typeof req.body.texto === 'string' ? req.body.texto.trim() : req.body.texto;
+        const { imagen_base64 } = req.body;
 
         if (!texto && !imagen_base64) {
             return res.status(400).json({ mensaje: 'Debes enviar "texto" o "imagen_base64".' });
