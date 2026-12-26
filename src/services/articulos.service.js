@@ -85,7 +85,7 @@ class ArticulosService extends BaseCatalogService {
                 return result.insertId;
             } catch (error) {
                 await conexion.rollback();
-                if (error.code === 'ER_DUP_ENTRY' && intento < MAX_INTENTOS) {
+                if (['ER_DUP_ENTRY', 'ER_LOCK_DEADLOCK'].includes(error.code) && intento < MAX_INTENTOS) {
                     continue;
                 }
                 throw error;

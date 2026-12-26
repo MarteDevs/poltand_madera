@@ -28,7 +28,7 @@ const errorHandler = (err, req, res, next) => {
     }
 
     // Error por defecto (500)
-    const statusCode = err.statusCode || 500;
+    const statusCode = err.statusCode || err.status || 500;
     const mensaje = statusCode === 500 ? 'Error interno del servidor' : err.message;
 
     res.status(statusCode).json({

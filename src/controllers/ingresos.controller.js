@@ -40,6 +40,40 @@ async function recalcularEstadoRequerimiento(conexion, requerimiento_id) {
 }
 
 // ==============================================================================
+// FUNCIONES HELPER: Bloqueos y validación de líneas
+// ==============================================================================
+// Se consulta antes de la transacción: una lectura normal dentro de ella fijaría
+// una foto de los datos anterior a los bloqueos.
+async function idsRequerimientos(conexion, detalles, ingreso_id = null) {
+    const ids = detalles.map(d => d.requerimiento_detalle_id).filter(Boolean);
+    const [rows] = await conexion.query(
+        `SELECT requerimiento_id FROM requerimientos_detalle
+         WHERE id IN (?)
+            OR id IN (SELECT requerimiento_detalle_id FROM ingresos_detalle WHERE ingreso_id = ?)`,
+        [ids.length ? ids : [0], ingreso_id]
+    );
+    return [...new Set(rows.map(r => r.requerimiento_id))];
+}
+
+// Siempre antes de tocar líneas o ingresos y en orden de id, para que el estado se calcule sin cruces
+async function bloquearRequerimientos(conexion, ids) {
+    if (ids.length === 0) return;
+    await conexion.query('SELECT id FROM requerimientos WHERE id IN (?) ORDER BY id FOR UPDATE', [ids]);
+}
+
+// Entregar más de lo pedido es normal en el negocio: aquí solo se exige que la línea exista.
+// Devuelve el mensaje de error, o null.
+async function errorDeLineas(conexion, detalles) {
+    const ids = detalles.map(d => d.requerimiento_detalle_id).filter(Boolean);
+    if (ids.length === 0) return null;
+
+    const [rows] = await conexion.query('SELECT id FROM requerimientos_detalle WHERE id IN (?)', [ids]);
+    const existentes = new Set(rows.map(r => r.id));
+    const i = detalles.findIndex(d => d.requerimiento_detalle_id && !existentes.has(d.requerimiento_detalle_id));
+    return i === -1 ? null : `Línea ${i + 1}: requerimiento_detalle_id no existe.`;
+}
+
+// ==============================================================================
 // 1. OBTENER FALTANTES (Para mostrar en la pantalla de "Registrar Ingreso" en Vue)
 // ==============================================================================
 const getRequerimientosPendientes = async (req, res, next) => {
@@ -177,10 +211,6 @@ const crearIngreso = async (req, res, next) => {
         destino_proveedor_id
     } = req.body;
 
-    if (!detalles || detalles.length === 0) {
-        return res.status(400).json({ mensaje: 'El ingreso debe tener al menos un artículo entregado.' });
-    }
-
     // Normalización de Fecha y Código (evita años 0026 y desfases de zona horaria)
     const { fechaNormalizada, anioMesDia } = normalizarFechaYCodigo(fecha);
     fecha = fechaNormalizada;
@@ -219,7 +249,15 @@ const crearIngreso = async (req, res, next) => {
     for (let intento = 1; intento <= MAX_INTENTOS; intento++) {
         const conexion = await db.getConnection();
         try {
+            const reqIds = await idsRequerimientos(conexion, detalles);
             await conexion.beginTransaction();
+
+            await bloquearRequerimientos(conexion, reqIds);
+            const errorLineas = await errorDeLineas(conexion, detalles);
+            if (errorLineas) {
+                await conexion.rollback();
+                return res.status(400).json({ mensaje: errorLineas });
+            }
 
             // 1. Generar Código de Ingreso
             const correlativo = await siguienteCorrelativoIngreso(conexion, prefijoDia);
@@ -297,7 +335,8 @@ const crearIngreso = async (req, res, next) => {
         } catch (error) {
             await conexion.rollback();
             const esDuplicadoDeCodigo = error.code === 'ER_DUP_ENTRY' && /codigo_ingreso/i.test(error.message || '');
-            if (esDuplicadoDeCodigo && intento < MAX_INTENTOS) {
+            // Dos ingresos a la vez el primer registro del día pueden cruzarse en el correlativo
+            if ((esDuplicadoDeCodigo || error.code === 'ER_LOCK_DEADLOCK') && intento < MAX_INTENTOS) {
                 continue;
             }
             return next(error);
@@ -413,6 +452,8 @@ const getDetalleIngreso = async (req, res, next) => {
                 ind.proveedor_id,
                 ind.mina_id,
                 COALESCE(r.codigo_req, 'EXTRA') AS codigo_req,
+                DATE_FORMAT(r.fecha, '%Y-%m-%d') AS fecha,
+                m.nombre AS mina,
                 COALESCE(a.nombre, a_extra.nombre) AS articulo,
                 COALESCE(p.nombre, p_extra.nombre) AS proveedor,
                 ind.cantidad_entregada,
@@ -424,6 +465,7 @@ const getDetalleIngreso = async (req, res, next) => {
             FROM ingresos_detalle ind
             LEFT JOIN requerimientos_detalle rd ON rd.id = ind.requerimiento_detalle_id
             LEFT JOIN requerimientos r ON r.id = rd.requerimiento_id
+            LEFT JOIN minas m ON m.id = COALESCE(r.mina_id, ind.mina_id)
             LEFT JOIN articulos a ON a.id = rd.articulo_id
             LEFT JOIN proveedores p ON p.id = rd.proveedor_id
             LEFT JOIN articulos a_extra ON a_extra.id = ind.articulo_id
@@ -495,7 +537,9 @@ const eliminarIngreso = async (req, res, next) => {
     try {
         const { id } = req.params;
 
+        const reqIds = await idsRequerimientos(conexion, [], id);
         await conexion.beginTransaction();
+        await bloquearRequerimientos(conexion, reqIds);
 
         const [reqsAfectados] = await conexion.query(`
             SELECT DISTINCT rd.requerimiento_id 
@@ -543,10 +587,6 @@ const actualizarIngreso = async (req, res, next) => {
             destino_proveedor_id
         } = req.body;
 
-        if (!detalles || detalles.length === 0) {
-            return res.status(400).json({ mensaje: 'El ingreso debe tener al menos un artículo entregado.' });
-        }
-
         // Normalización de fecha segura
         const { fechaNormalizada } = normalizarFechaYCodigo(fecha);
         fecha = fechaNormalizada;
@@ -566,7 +606,15 @@ const actualizarIngreso = async (req, res, next) => {
             destino_proveedor_id = null;
         }
 
+        const reqIds = await idsRequerimientos(conexion, detalles, id);
         await conexion.beginTransaction();
+
+        await bloquearRequerimientos(conexion, reqIds);
+        const errorLineas = await errorDeLineas(conexion, detalles);
+        if (errorLineas) {
+            await conexion.rollback();
+            return res.status(400).json({ mensaje: errorLineas });
+        }
 
         // 1. Obtener requerimientos afectados actuales
         const [reqsAfectadosViejos] = await conexion.query(`

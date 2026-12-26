@@ -1,6 +1,11 @@
 const db = require('../config/db');
 const bcrypt = require('bcrypt');
 
+const ROL_SUPERADMIN = 1;
+// Se aceptan como número o texto; cualquier otra cosa (true, [1], "01") se rechaza
+const ROLES_VALIDOS = [1, 2, 3, '1', '2', '3'];
+const MENSAJE_SOLO_SUPERADMIN = 'Acceso denegado: solo un Super Admin puede crear, editar o desactivar cuentas Super Admin';
+
 const getUsuarios = async (req, res, next) => {
     try {
         const [rows] = await db.query(`
@@ -21,6 +26,12 @@ const crearUsuario = async (req, res, next) => {
 
         if (!nombre || !username || !password || !rol_id) {
             return res.status(400).json({ mensaje: 'Todos los campos son obligatorios' });
+        }
+        if (!ROLES_VALIDOS.includes(rol_id)) {
+            return res.status(400).json({ mensaje: 'rol_id inválido: debe ser 1, 2 o 3' });
+        }
+        if (Number(rol_id) === ROL_SUPERADMIN && req.usuario.rol_id !== ROL_SUPERADMIN) {
+            return res.status(403).json({ mensaje: MENSAJE_SOLO_SUPERADMIN });
         }
 
         // Verificar si el usuario ya existe
@@ -54,6 +65,15 @@ const actualizarUsuario = async (req, res, next) => {
 
         if (!nombre || !username || !rol_id) {
             return res.status(400).json({ mensaje: 'El nombre, username y rol son obligatorios' });
+        }
+        if (!ROLES_VALIDOS.includes(rol_id)) {
+            return res.status(400).json({ mensaje: 'rol_id inválido: debe ser 1, 2 o 3' });
+        }
+        if (req.usuario.rol_id !== ROL_SUPERADMIN) {
+            const [[actual]] = await db.query('SELECT rol_id FROM usuarios WHERE id = ?', [id]);
+            if (Number(rol_id) === ROL_SUPERADMIN || actual?.rol_id === ROL_SUPERADMIN) {
+                return res.status(403).json({ mensaje: MENSAJE_SOLO_SUPERADMIN });
+            }
         }
 
         // Verificar si el nuevo username choca con el de otro usuario
@@ -98,6 +118,12 @@ const desactivarUsuario = async (req, res, next) => {
         // Validar que no se borre a sí mismo
         if (req.usuario.id == id) {
             return res.status(400).json({ mensaje: 'No puedes borrar tu propia cuenta' });
+        }
+        if (req.usuario.rol_id !== ROL_SUPERADMIN) {
+            const [[actual]] = await db.query('SELECT rol_id FROM usuarios WHERE id = ?', [id]);
+            if (actual?.rol_id === ROL_SUPERADMIN) {
+                return res.status(403).json({ mensaje: MENSAJE_SOLO_SUPERADMIN });
+            }
         }
 
         const [resultado] = await db.query('UPDATE usuarios SET estado = 0 WHERE id = ?', [id]);

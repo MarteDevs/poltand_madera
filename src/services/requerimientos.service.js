@@ -1,5 +1,7 @@
 const pool = require('../config/db');
 
+const errorDeNegocio = (mensaje, statusCode = 400) => Object.assign(new Error(mensaje), { statusCode });
+
 class RequerimientosService {
     /**
      * Genera un código de requerimiento secuencial para el mes actual
@@ -168,6 +170,9 @@ class RequerimientosService {
         try {
             await conexion.beginTransaction();
 
+            // Bloqueo: que no entre un ingreso entre la comprobación y el borrado
+            await conexion.query('SELECT id FROM requerimientos WHERE id = ? FOR UPDATE', [id]);
+
             // Verificar si tiene ingresos
             const [ingresos] = await conexion.query(
                 `SELECT COUNT(*) as total FROM ingresos_detalle id 
@@ -177,7 +182,7 @@ class RequerimientosService {
             );
 
             if (ingresos[0].total > 0) {
-                throw new Error('No se puede eliminar un requerimiento que ya tiene ingresos registrados.');
+                throw errorDeNegocio('No se puede eliminar un requerimiento que ya tiene ingresos registrados.');
             }
 
             await conexion.query('DELETE FROM requerimientos WHERE id = ?', [id]);
@@ -199,6 +204,14 @@ class RequerimientosService {
 
             const { fecha, mina_id, supervisor_id, tipo_pago, detalles } = data;
 
+            // Mismo bloqueo que los ingresos: lo entregado no cambia mientras se edita
+            const [[requerimiento]] = await conexion.query(
+                'SELECT is_cerrado FROM requerimientos WHERE id = ? FOR UPDATE', [id]
+            );
+            if (!requerimiento) {
+                throw errorDeNegocio('Requerimiento no encontrado', 404);
+            }
+
             // 1. Obtener detalles actuales con lo entregado para validar
             const [detallesActuales] = await conexion.query(`
                 SELECT rd.id, rd.articulo_id, rd.cantidad as pedido, 
@@ -217,12 +230,13 @@ class RequerimientosService {
                 
                 // Si el item ya no está en el nuevo set y tiene entregas -> Error
                 if (!itemData && actual.entregado > 0) {
-                    throw new Error(`No se puede eliminar el artículo ID ${actual.articulo_id} porque ya tiene entregas registradas.`);
+                    throw errorDeNegocio(`No se puede eliminar el artículo ID ${actual.articulo_id} porque ya tiene entregas registradas.`);
                 }
                 
-                // Si el item está pero la nueva cantidad es menor a lo entregado -> Error
-                if (itemData && itemData.cantidad < actual.entregado) {
-                    throw new Error(`La nueva cantidad para el artículo ID ${actual.articulo_id} no puede ser menor a lo ya entregado (${actual.entregado}).`);
+                // Bajar la cantidad por debajo de lo entregado -> Error. Si ya se entregó más
+                // de lo pedido (es normal), se permite conservar o subir la cantidad actual.
+                if (itemData && itemData.cantidad < Math.min(actual.entregado, actual.pedido)) {
+                    throw errorDeNegocio(`La nueva cantidad para el artículo ID ${actual.articulo_id} no puede ser menor a lo ya entregado (${actual.entregado}).`);
                 }
             }
 
@@ -276,10 +290,10 @@ class RequerimientosService {
                 GROUP BY rd.id
             `, [id]);
 
-            let nuevoEstado = 'PENDIENTE';
+            let nuevoEstado = requerimiento.is_cerrado ? 'COMPLETADO' : 'PENDIENTE';
             const totalEntregado = finalStats.reduce((acc, curr) => acc + parseFloat(curr.entregado), 0);
             
-            if (totalEntregado > 0) {
+            if (!requerimiento.is_cerrado && totalEntregado > 0) {
                 const todoCompletado = finalStats.every(f => parseFloat(f.entregado) >= parseFloat(f.pedido));
                 nuevoEstado = todoCompletado ? 'COMPLETADO' : 'PARCIAL';
             }
@@ -302,7 +316,7 @@ class RequerimientosService {
             [id]
         );
         if (result.affectedRows === 0) {
-            throw new Error('Requerimiento no encontrado');
+            throw errorDeNegocio('Requerimiento no encontrado', 404);
         }
         return { success: true };
     }

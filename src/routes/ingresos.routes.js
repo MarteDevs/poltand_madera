@@ -3,7 +3,7 @@ const router = express.Router();
 const ingresosController = require('../controllers/ingresos.controller');
 const { verificarToken, esAdmin } = require('../middleware/auth.middleware');
 const { validarApiKey } = require('../middleware/apiKey.middleware');
-const { validarCamposRequeridos, validarIdParam } = require('../middleware/validator.middleware');
+const { validarCamposRequeridos, validarIdParam, validarCantidadesIngreso } = require('../middleware/validator.middleware');
 
 const camposIngreso = ['fecha', 'detalles'];
 
@@ -23,10 +23,10 @@ router.get('/pendientes', verificarToken, ingresosController.getRequerimientosPe
 router.get('/:id/detalle', [verificarToken, validarIdParam], ingresosController.getDetalleIngreso);
 
 // POST: Registrar un camión/viaje con sus entregas
-router.post('/', [verificarToken, esAdmin, validarCamposRequeridos(camposIngreso)], ingresosController.crearIngreso);
+router.post('/', [verificarToken, esAdmin, validarCamposRequeridos(camposIngreso), validarCantidadesIngreso], ingresosController.crearIngreso);
 
 // PUT: Actualizar/Editar un ingreso existente
-router.put('/:id', [verificarToken, esAdmin, validarIdParam, validarCamposRequeridos(camposIngreso)], ingresosController.actualizarIngreso);
+router.put('/:id', [verificarToken, esAdmin, validarIdParam, validarCamposRequeridos(camposIngreso), validarCantidadesIngreso], ingresosController.actualizarIngreso);
 
 // DELETE: Eliminar un ingreso
 router.delete('/:id', [verificarToken, esAdmin, validarIdParam], ingresosController.eliminarIngreso);
