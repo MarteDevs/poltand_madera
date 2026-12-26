@@ -1,0 +1,63 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }} # nunca cortar un despliegue
+
+jobs:
+  pruebas:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      mysql:
+        image: mysql:8.0@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b
+        env:
+          MYSQL_ROOT_PASSWORD: clave-local-de-pruebas # base desechable, no es un secreto
+          MYSQL_DATABASE: madera_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h127.0.0.1 -pclave-local-de-pruebas"
+          --health-interval=5s --health-timeout=5s --health-retries=30
+    env:
+      TEST_DB_HOST: 127.0.0.1
+      TEST_DB_PORT: 3306
+      TEST_DB_USER: root
+      TEST_DB_PASSWORD: clave-local-de-pruebas
+      TEST_DB_NAME: madera_test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: timeout -k 5 300 npm test
+
+  desplegar:
+    needs: pruebas
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: produccion
+    permissions: {}
+    steps:
+      - name: Desplegar en el VPS
+        env:
+          CLAVE: ${{ secrets.CLAVE_DESPLIEGUE }}
+        run: |
+          umask 077
+          printf '%s\n' "$CLAVE" > "$RUNNER_TEMP/clave"
+          echo 'poltand.duckdns.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHOm8GzBPa5Il6g5bneftWyfYLZ2AXqvIPeID5s9DG8x' > "$RUNNER_TEMP/servidor"
+          ssh -i "$RUNNER_TEMP/clave" -o IdentitiesOnly=yes -o BatchMode=yes -o ServerAliveInterval=30 \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/servidor" \
+            root@poltand.duckdns.org "api $GITHUB_SHA"
