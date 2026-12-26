@@ -13,7 +13,7 @@ const login = async (req, res, next) => {
         );
 
         if (rows.length === 0) {
-            return res.status(401).json({ mensaje: 'Usuario no encontrado o inactivo' });
+            return res.status(401).json({ mensaje: 'Usuario o contraseña incorrectos' });
         }
 
         const usuario = rows[0];
@@ -22,7 +22,7 @@ const login = async (req, res, next) => {
         const passwordValida = await bcrypt.compare(password, usuario.password);
 
         if (!passwordValida) {
-            return res.status(401).json({ mensaje: 'Contraseña incorrecta' });
+            return res.status(401).json({ mensaje: 'Usuario o contraseña incorrectos' });
         }
 
         // 3. Generar el Token JWT (El "Pase VIP")
